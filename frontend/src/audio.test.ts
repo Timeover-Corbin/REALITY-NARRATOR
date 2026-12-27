@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AudioPlayer } from './audio';
+import { characters, previewLine } from './characters';
 import { cloneConfig, DEFAULT_CONFIG } from './config';
 import type { NarrationResponse } from './types';
 
 class TestUtterance {
-  lang = ''; volume = 1; rate = 1;
+  lang = ''; volume = 1; rate = 1; pitch = 1;
   voice: SpeechSynthesisVoice | null = null;
   onstart: (() => void) | null = null;
   onend: (() => void) | null = null;
@@ -118,12 +119,31 @@ describe('browser voice playback', () => {
     const { player, config, synth, utterance } = browserSpeech();
     const controller = new AbortController();
     const playing = player.previewBrowserVoice(config, controller.signal);
-    expect(utterance().text).toBe('你好，这是一段浏览器语音测试。');
+    expect(utterance().text).toBe(previewLine(config.narration));
     expect(utterance().voice).toBe(online);
     utterance().onend!();
     await playing;
     controller.abort();
     await player.previewBrowserVoice(config, controller.signal);
     expect(synth.speak).toHaveBeenCalledOnce();
+  });
+
+  it('uses the same character prosody for preview and narration, scaled by the user rate', async () => {
+    const { player, config, utterance } = browserSpeech();
+    config.narration.character = 'sportscaster';
+    config.audio.speech_rate = .8;
+    const signal = new AbortController().signal;
+    const preview = player.previewBrowserVoice(config, signal);
+    expect(utterance().text).toBe(previewLine(config.narration));
+    expect(utterance().rate).toBeCloseTo(.8 * characters.sportscaster.rate);
+    expect(utterance().pitch).toBe(characters.sportscaster.pitch);
+    utterance().onend!();
+    await preview;
+    const playback = player.play(narration, config, signal);
+    expect(utterance().text).toBe(narration.narration);
+    expect(utterance().rate).toBeCloseTo(.8 * characters.sportscaster.rate);
+    expect(utterance().pitch).toBe(characters.sportscaster.pitch);
+    utterance().onend!();
+    await playback;
   });
 });

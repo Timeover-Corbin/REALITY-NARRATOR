@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 from test_pipeline import config, jpeg, metadata, wav_bytes
 
 
-VISION = {"should_speak": True, "observation": "a cup", "narration": "A very important cup."}
+VISION = {"should_speak": True, "observation": "a cup", "narration": "A very important cup.",
+          "event_type": "lift_cup", "event_state": "start", "salience": 2}
 
 
 def vision_response(provider, content=None):
@@ -34,6 +35,7 @@ async def test_provider_routes_key_and_chronological_images(config, provider):
             assert body["model"] == "gpt-4.1-mini"
             assert body["store"] is False
             assert body["text"]["format"]["schema"]["additionalProperties"] is False
+            assert set(body["text"]["format"]["schema"]["required"]) == set(VISION)
             parts = body["input"][0]["content"]
             assert sum(part["type"] == "input_image" for part in parts) == 12
             assert parts[0]["text"] == "Frame 1, 0.00s"
@@ -44,7 +46,7 @@ async def test_provider_routes_key_and_chronological_images(config, provider):
             assert body["response_format"] == {"type": "json_object"}
             assert body["thinking"] == {"type": "disabled"}
             prompt = body["messages"][0]["content"]
-            assert '"required": ["should_speak", "observation", "narration"]' in prompt
+            assert '"required": ' + json.dumps(list(VISION)) in prompt
             assert "never null" in prompt
             parts = body["messages"][1]["content"]
             assert sum(part["type"] == "image_url" for part in parts) == 12
@@ -166,6 +168,7 @@ async def test_deepseek_reports_safe_specific_format_errors(config, content, rea
 
 @pytest.mark.parametrize("status", [401, 429, 500])
 async def test_upstream_errors_do_not_expose_private_payload(config, status):
+    config["narration"]["provider"] = "openai"
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(status, text="secret private payload"))) as client:
         with pytest.raises(ProviderError) as error:
             await AIProvider(Settings(openai_api_key="test-key"), client).describe([jpeg()] * 12, metadata(config), "Return JSON")

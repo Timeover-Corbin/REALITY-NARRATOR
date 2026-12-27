@@ -1,5 +1,5 @@
 import defaults from '../../config/defaults.json';
-import type { RuntimeConfig, Style } from './types';
+import type { CharacterId, RuntimeConfig, Style } from './types';
 
 export const DEFAULT_CONFIG = defaults as RuntimeConfig;
 export const DEFAULT_STYLES: Style[] = [
@@ -36,8 +36,11 @@ export function validateConfig(config: RuntimeConfig): string[] {
   if (c.sample_fps * c.window_seconds < c.frame_count) errors.push('观察窗口 × 截图频率必须至少等于图片数量');
   if (!['zh-CN', 'en-US'].includes(n.language)) errors.push('不支持的语言');
   if (!['openai', 'deepseek'].includes(n.provider)) errors.push('请选择 GPT 或 DeepSeek');
-  if (!['grandma', 'skeptic'].includes(n.character)) errors.push('不支持的旁白角色');
-  if (!['browser', 'openai', 'elevenlabs'].includes(a.provider)) errors.push('不支持的语音来源');
+  if (!['quiet', 'normal', 'unhinged'].includes(n.chattiness)) errors.push('不支持的旁白频率');
+  if (typeof n.event_memory !== 'boolean' || typeof n.smart_silence !== 'boolean') errors.push('记忆或静默设置无效');
+  if (!['grandma', 'skeptic', 'butler', 'sportscaster', 'advisor'].includes(n.character)) errors.push('不支持的旁白角色');
+  if (!['browser', 'openai', 'elevenlabs', 'kokoro', 'deepseek'].includes(a.provider)) errors.push('不支持的语音来源');
+  if (!['stella', 'tide'].includes(a.deepseek_voice)) errors.push('不支持的 DeepSeek 音色');
   if (typeof a.browser_voice_uri !== 'string' || a.browser_voice_uri.length > 500) errors.push('浏览器声音标识无效');
   if (!['fixed', 'random'].includes(n.style_mode)) errors.push('不支持的风格模式');
   if (!STYLE_IDS.includes(n.fixed_style)) errors.push('不支持的旁白风格');
@@ -50,10 +53,36 @@ export function loadSavedConfig(fallback = DEFAULT_CONFIG): RuntimeConfig {
     const saved = localStorage.getItem('reality-narrator-config-v2');
     if (saved) {
       const config = JSON.parse(saved) as RuntimeConfig;
-      // Add the character without discarding existing camera or playback preferences.
+      // Migrate old preferences without changing an existing provider or camera choice.
+      config.audio.deepseek_voice ??= fallback.audio.deepseek_voice;
       config.narration.character ??= fallback.narration.character;
+      config.narration.event_memory ??= fallback.narration.event_memory;
+      config.narration.smart_silence ??= fallback.narration.smart_silence;
+      config.narration.chattiness ??= fallback.narration.chattiness;
       if (!validateConfig(config).length) return config;
     }
   } catch { /* Ignore stale browser preferences, including incompatible shapes. */ }
   return cloneConfig(fallback);
+}
+
+// Other roles' browser voices are device preferences. Keep them out of uploaded metadata.
+function voiceKey(character: CharacterId, language: RuntimeConfig['narration']['language']) {
+  return `reality-narrator-voice-${character}-${language}`;
+}
+
+export function saveVoice(config: RuntimeConfig) {
+  const { character, language } = config.narration;
+  try { localStorage.setItem(voiceKey(character, language), config.audio.browser_voice_uri); }
+  catch { /* Private browsing may disable preferences. */ }
+}
+
+export function changeRole(config: RuntimeConfig, character: CharacterId, language: RuntimeConfig['narration']['language']): RuntimeConfig {
+  let voice = '';
+  try { voice = localStorage.getItem(voiceKey(character, language)) || ''; }
+  catch { /* Use automatic voice selection. */ }
+  const unsupported = config.audio.provider === 'elevenlabs' && character !== 'grandma' && character !== 'skeptic';
+  return {
+    ...config, narration: { ...config.narration, character, language },
+    audio: { ...config.audio, provider: unsupported ? 'browser' : config.audio.provider, browser_voice_uri: voice.length <= 500 ? voice : '' },
+  };
 }

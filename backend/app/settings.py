@@ -36,7 +36,7 @@ class Settings:
 
     def elevenlabs_voice_for(self, character: str) -> str:
         return {"grandma": self.elevenlabs_grandma_voice_id,
-                "skeptic": self.elevenlabs_skeptic_voice_id}[character]
+                "skeptic": self.elevenlabs_skeptic_voice_id}.get(character, "")
 
     @classmethod
     def from_env(cls) -> "Settings":

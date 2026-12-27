@@ -2,10 +2,11 @@ import asyncio
 import base64
 import hashlib
 import time
+from typing import get_args
 
-from .models import BatchMetadata, VisionResult, VoicePreviewRequest
+from .models import BatchMetadata, ElevenLabsCharacter, MIN_SALIENCE, VisionResult, VoicePreviewRequest
 from .prompts import build_prompt, choose_style, load_character
-from .provider import ProviderError
+from .provider import KOKORO_TIMEOUT, ProviderError
 
 DEMO_LINES = {
     "grandma": {
@@ -16,7 +17,47 @@ DEMO_LINES = {
         "zh-CN": "椅子又挪了。不得了，看来不是椅子放错，是整间房子盖偏了。",
         "en-US": "The chair moves again. Incredible. Apparently the problem isn't the chair. They built the room in the wrong place.",
     },
+    "butler": {
+        "zh-CN": "您又把椅子挪回原处了。容我撤回刚才对新布局的赞美。",
+        "en-US": "The chair is back where it was. I shall withdraw my compliments on the new layout.",
+    },
+    "sportscaster": {
+        "zh-CN": "伸手，抓杯，举到嘴边！一个假动作，杯子原路返回。",
+        "en-US": "A reach, a lift, right up to the lips! What a fake. The mug goes straight back down.",
+    },
+    "advisor": {
+        "zh-CN": "手机放下又拿起，重复性很好。现在试试只做前半段。",
+        "en-US": "Phone down, phone up. Very reproducible. Now try just the first half.",
+    },
 }
+
+
+def should_narrate(result: VisionResult, metadata: BatchMetadata) -> bool:
+    """Veto low-value lines before synthesis, without dropping the observation."""
+    if not result.should_speak:
+        return False
+    size = metadata.config.loop.history_size
+    if size and any(line.strip().casefold() == result.narration.casefold()
+                    for line in metadata.recent_narrations[-size:]):
+        return False
+    if "event_type" not in result.model_fields_set:
+        # Legacy three-field responses have no reliable event score.
+        return True
+    if result.event_state == "none" or result.event_type == "none":
+        return False
+    if result.salience < MIN_SALIENCE[metadata.config.narration.chattiness]:
+        return False
+    if result.event_state == "ongoing":
+        for event in reversed(metadata.remembered_events):
+            if event.event_type != result.event_type:
+                continue
+            if event.event_state == "end":
+                break
+            if event.spoken:
+                return False
+            if event.event_state in {"start", "reversal"}:
+                break
+    return True
 
 
 class NarrationService:
@@ -26,16 +67,22 @@ class NarrationService:
     async def preview_voice(self, request: VoicePreviewRequest) -> dict:
         character = load_character(request.character)
         text = character["preview"][request.language]
-        audio = await self.provider.synthesize_elevenlabs(text, request.language, request.character)
+        if request.provider == "deepseek":
+            audio = await self.provider.synthesize_deepseek(text, request.deepseek_voice)
+        elif request.provider == "kokoro":
+            audio = await self.provider.synthesize_kokoro(text, request.language, character)
+        else:
+            audio = await self.provider.synthesize_elevenlabs(text, request.language, request.character)
         return {"character": request.character, "narration": text,
                 "audio_base64": base64.b64encode(audio.data).decode(),
-                "audio_mime_type": audio.mime_type, "audio_source": "elevenlabs"}
+                "audio_mime_type": audio.mime_type, "audio_source": request.provider}
 
     async def run(self, images: list[bytes], metadata: BatchMetadata) -> dict:
         started = time.perf_counter()
         style = choose_style(metadata)
         character = load_character(metadata.config.narration.character)
         audio = None
+        tts_blocked = False
         warning = None
         vision_ms = tts_ms = 0
         if metadata.mode == "demo":
@@ -48,16 +95,26 @@ class NarrationService:
         else:
             result = await self.provider.describe(images, metadata, build_prompt(metadata, style))
             vision_ms = round((time.perf_counter() - started) * 1000)
-            limit = metadata.config.narration.max_characters
-            if len(result.narration) > limit:
-                result.narration = result.narration[:limit - 1].rstrip() + "…"
-            if result.should_speak and metadata.config.audio.provider in {"openai", "elevenlabs"}:
+        limit = metadata.config.narration.max_characters
+        if len(result.narration) > limit:
+            result.narration = result.narration[:limit - 1].rstrip() + "…"
+        if metadata.mode == "live":
+            if not should_narrate(result, metadata):
+                result = result.model_copy(update={"should_speak": False, "narration": ""})
+            source = metadata.config.audio.provider
+            if result.should_speak and source != "browser":
                 tts_started = time.perf_counter()
                 try:
                     remaining = metadata.config.loop.request_timeout_seconds - (tts_started - started) - 1
                     if remaining <= 0:
                         raise ProviderError("语音合成的时间预算不足。")
-                    if metadata.config.audio.provider == "elevenlabs":
+                    if source == "deepseek":
+                        synthesis = self.provider.synthesize_deepseek(result.narration, metadata.config.audio.deepseek_voice)
+                    elif source == "kokoro":
+                        synthesis = self.provider.synthesize_kokoro(result.narration, metadata.config.narration.language, character)
+                    elif source == "elevenlabs":
+                        if character["id"] not in get_args(ElevenLabsCharacter):
+                            raise ProviderError("此角色没有配置 ElevenLabs 音色。", blocks_tts=True)
                         synthesis = self.provider.synthesize_elevenlabs(
                             result.narration, metadata.config.narration.language, character["id"])
                     else:
@@ -65,13 +122,12 @@ class NarrationService:
                         synthesis = self.provider.synthesize(result.narration, metadata.config.narration.language, direction)
                     audio = await asyncio.wait_for(synthesis, timeout=remaining)
                 except TimeoutError:
-                    warning = "云端语音合成超时，将尝试浏览器语音。"
+                    tts_blocked = source == "kokoro"
+                    warning = KOKORO_TIMEOUT + " 将尝试浏览器语音。" if tts_blocked else "云端语音合成超时，将尝试浏览器语音。"
                 except ProviderError as exc:
+                    tts_blocked = exc.blocks_tts or source == "kokoro"
                     warning = f"{exc} 将尝试浏览器语音。"
                 tts_ms = round((time.perf_counter() - tts_started) * 1000)
-        limit = metadata.config.narration.max_characters
-        if len(result.narration) > limit:
-            result.narration = result.narration[:limit - 1].rstrip() + "…"
         return {
             "batch_id": metadata.batch_id,
             "mode": metadata.mode,
@@ -83,5 +139,6 @@ class NarrationService:
             "audio_mime_type": audio.mime_type if audio else None,
             "audio_source": metadata.config.audio.provider if audio else ("browser" if result.should_speak else "none"),
             "warning": warning,
+            "tts_blocked": tts_blocked,
             "timings": {"vision_ms": vision_ms, "tts_ms": tts_ms, "total_ms": round((time.perf_counter() - started) * 1000)},
         }

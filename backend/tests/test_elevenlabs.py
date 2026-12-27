@@ -85,6 +85,7 @@ async def test_upstream_errors_are_safe_and_do_not_echo_private_data(status):
     assert "private-scene" not in str(error.value)
     assert "eleven-test-secret" not in str(error.value)
     assert error.value.status_code == (status if status in {402, 429} else 502)
+    assert error.value.blocks_tts == (status in {401, 402, 403, 404})
 
 
 @pytest.mark.parametrize("data,content_type", [
@@ -125,6 +126,7 @@ async def test_cancellation_reaches_the_inflight_tts_request():
 
 
 async def test_tts_failure_preserves_real_vision_text_and_reports_browser_fallback(config):
+    config["narration"]["provider"] = "openai"
     config["audio"]["provider"] = "elevenlabs"
     def handler(request):
         if request.url.host == "api.elevenlabs.io":
@@ -138,9 +140,11 @@ async def test_tts_failure_preserves_real_vision_text_and_reports_browser_fallba
     assert result["audio_base64"] is None
     assert result["audio_source"] == "browser"
     assert "ElevenLabs" in result["warning"] and "浏览器" in result["warning"]
+    assert result["tts_blocked"] is True
 
 
 async def test_silence_never_calls_elevenlabs(config):
+    config["narration"]["provider"] = "openai"
     config["audio"]["provider"] = "elevenlabs"
     def handler(request):
         assert request.url.host != "api.elevenlabs.io"
@@ -150,7 +154,7 @@ async def test_silence_never_calls_elevenlabs(config):
     assert result["audio_source"] == "none"
 
 
-@pytest.mark.parametrize("character", ["grandma", "skeptic"])
+@pytest.mark.parametrize("character", ["grandma", "skeptic", "butler", "sportscaster", "advisor"])
 async def test_demo_is_still_free_and_explicit_with_a_selected_character(config, character):
     config["audio"]["provider"] = "elevenlabs"
     config["narration"].update(character=character, language="en-US")

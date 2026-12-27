@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from .models import BatchMetadata, RuntimeConfig, VoicePreviewRequest
 from .prompts import load_styles
-from .provider import AIProvider, ProviderError
+from .provider import AIProvider, KOKORO_TIMEOUT, ProviderError
 from .service import NarrationService
 from .settings import ROOT, Settings
 
@@ -54,7 +54,7 @@ def create_app(settings: Settings | None = None, service=None) -> FastAPI:
             app.state.service = service or NarrationService(AIProvider(settings, client))
             yield
 
-    app = FastAPI(title="Reality Narrator", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="Reality Narrator", version="1.2.0", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins), allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
     slots = asyncio.Semaphore(settings.max_concurrent_requests)
 
@@ -130,7 +130,9 @@ def create_app(settings: Settings | None = None, service=None) -> FastAPI:
         try:
             await asyncio.wait_for(slots.acquire(), timeout=0.5)
             acquired = True
-            return await run_cancellable(request, app.state.service.preview_voice(payload), 45, "声音试听请求超时")
+            local = payload.provider == "kokoro"
+            return await run_cancellable(request, app.state.service.preview_voice(payload),
+                                         13 if local else 45, KOKORO_TIMEOUT if local else "声音试听请求超时")
         except TimeoutError as exc:
             raise HTTPException(429, "后端正在处理其他批次，请稍后再试。") from exc
         except ProviderError as exc:

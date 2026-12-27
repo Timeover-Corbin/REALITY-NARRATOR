@@ -16,7 +16,7 @@
     "max_consecutive_errors": 3
   },
   "narration": {
-    "provider": "openai",
+    "provider": "deepseek",
     "character": "grandma",
     "language": "en-US",
     "style_mode": "random",
@@ -28,12 +28,16 @@
       "epic",
       "unreliable"
     ],
-    "max_characters": 220
+    "max_characters": 220,
+    "chattiness": "normal",
+    "smart_silence": true,
+    "event_memory": true
   },
   "audio": {
     "provider": "browser",
     "browser_voice_uri": "",
     "volume": 0.9,
-    "speech_rate": 1
+    "speech_rate": 1,
+    "deepseek_voice": "stella"
   }
 }

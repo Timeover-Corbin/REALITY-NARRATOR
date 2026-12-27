@@ -1,4 +1,5 @@
-"""GPT / DeepSeek image narration and independent cloud speech via REST."""
+"""GPT / DeepSeek image narration and independent local or cloud speech."""
+import asyncio
 import base64
 import io
 import json
@@ -6,20 +7,24 @@ import logging
 import re
 import wave
 from dataclasses import dataclass
+from typing import get_args
 
 import httpx
 from pydantic import ValidationError
 
-from .models import BatchMetadata, VisionResult
+from .models import BatchMetadata, DeepSeekVoice, EVENT_TYPE_PATTERN, EventState, VisionResult
 from .settings import Settings
 
 logger = logging.getLogger(__name__)
+KOKORO_TIMEOUT = "Kokoro 本地语音合成超时。"
+KOKORO_UNAVAILABLE = "Kokoro 本地语音不可用，请检查本机 8880 端口的服务和音色配置。"
 
 
 class ProviderError(Exception):
-    def __init__(self, message: str, status_code: int = 502):
+    def __init__(self, message: str, status_code: int = 502, *, blocks_tts: bool = False):
         super().__init__(message)
         self.status_code = status_code
+        self.blocks_tts = blocks_tts or status_code in {401, 402, 403}
 
 
 @dataclass(frozen=True)
@@ -42,7 +47,7 @@ def validate_wav(data: bytes) -> AudioResult:
 
 
 def pcm_to_wav(data: bytes) -> AudioResult:
-    # OpenAI PCM and ElevenLabs pcm_24000 are 24kHz signed 16-bit mono.
+    # All supported PCM sources return 24 kHz signed 16-bit mono.
     if not data or len(data) % 2 or len(data) > 24000 * 2 * 90:
         raise ProviderError("TTS返回了无效或过长的PCM音频。")
     output = io.BytesIO()
@@ -54,14 +59,42 @@ def pcm_to_wav(data: bytes) -> AudioResult:
     return validate_wav(output.getvalue())
 
 
+async def read_pcm_response(response: httpx.Response) -> AudioResult:
+    """Read a complete raw PCM response. Discard partial audio on any failure."""
+    mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
+    if response.status_code != 200 or mime not in {"audio/pcm", "audio/x-pcm", "audio/raw", "application/octet-stream"}:
+        raise ValueError("Expected PCM")
+    output = bytearray()
+    async for chunk in response.aiter_bytes(chunk_size=65536):
+        if len(output) + len(chunk) > 24000 * 2 * 90:
+            raise ValueError("Oversized PCM")
+        output.extend(chunk)
+    length = response.headers.get("content-length")
+    if length is not None and "content-encoding" not in response.headers and int(length) != len(output):
+        raise ValueError("Incomplete PCM")
+    # Some servers mislabel error pages or container formats as octet-stream.
+    prefix = bytes(output[:128]).removeprefix(b"\xef\xbb\xbf").lstrip()
+    if prefix.startswith((b"RIFF", b"RF64", b"OggS", b"ID3", b"fLaC")) or (
+        prefix.startswith((b"<", b"[", b"{")) and b"\x00" not in prefix
+    ):
+        raise ValueError("Unexpected PCM content")
+    try:
+        return pcm_to_wav(bytes(output))
+    except ProviderError as exc:
+        raise ValueError("Invalid PCM") from exc
+
+
 VISION_SCHEMA = {
     "type": "object",
     "properties": {
         "should_speak": {"type": "boolean"},
         "observation": {"type": "string"},
         "narration": {"type": "string"},
+        "event_type": {"type": "string", "pattern": EVENT_TYPE_PATTERN, "maxLength": 48},
+        "event_state": {"type": "string", "enum": list(get_args(EventState))},
+        "salience": {"type": "integer", "minimum": 0, "maximum": 3},
     },
-    "required": ["should_speak", "observation", "narration"],
+    "required": ["should_speak", "observation", "narration", "event_type", "event_state", "salience"],
     "additionalProperties": False,
 }
 
@@ -75,6 +108,10 @@ def vision_format_error(errors: list[dict]) -> str:
             reason = f"缺少字段 {field}"
         elif kind == "extra_forbidden":
             reason = "包含约定之外的字段"
+        elif field in {"event_type", "event_state", "salience"}:
+            reason = f"{field} 不符合事件格式"
+        elif kind == "value_error" and "事件字段不完整" in error["msg"]:
+            reason = "事件字段不完整"
         elif kind in {"bool_type", "bool_parsing"}:
             reason = "should_speak 必须是布尔值 true 或 false"
         elif kind == "string_type" and field:
@@ -112,8 +149,6 @@ def parse_vision_result(text: str, provider: str, batch_id: str) -> VisionResult
             except ValidationError as exc:
                 reason = vision_format_error(exc.errors(include_input=False, include_context=False))
             else:
-                if not result.should_speak:
-                    result.narration = ""
                 return result
     # Log only the failure category, never model text, images or credentials.
     logger.warning("%s vision format rejected (batch=%s): %s", provider, batch_id, reason)
@@ -124,8 +159,8 @@ def check_status(response: httpx.Response, provider: str):
     status = response.status_code
     if status < 400:
         return
-    if status in {401, 403}:
-        raise ProviderError(f"{provider}拒绝访问，请检查API Key及模型权限。")
+    if status in {401, 402, 403}:
+        raise ProviderError(f"{provider}拒绝访问，请检查API Key及模型权限。", blocks_tts=True)
     if status == 429:
         raise ProviderError(f"{provider}配额或请求频率超限，请稍后再试。", 429)
     raise ProviderError(f"{provider}请求失败（HTTP {status}），请检查模型名、接口地址及账户可用性。")
@@ -189,7 +224,7 @@ class AIProvider:
             # JSON mode guarantees syntax, so also send the application's field contract.
             format_contract = (
                 "\n\nRequired JSON output schema:\n" + json.dumps(VISION_SCHEMA)
-                + "\nInclude all three fields and no other fields. should_speak must be a JSON boolean."
+                + "\nInclude all six fields and no other fields. should_speak must be a JSON boolean."
                 " observation and narration must be strings, never null, each at most 1000 characters."
                 " If should_speak is true, both strings must be non-empty."
                 " If should_speak is false, narration must be an empty string."
@@ -216,7 +251,7 @@ class AIProvider:
     async def synthesize(self, narration: str, language: str, style: dict) -> AudioResult:
         key = self.settings.openai_api_key
         if not key:
-            raise ProviderError("OpenAI云端语音需要 OPENAI_API_KEY。", 503)
+            raise ProviderError("OpenAI云端语音需要 OPENAI_API_KEY。", 503, blocks_tts=True)
         payload = {
             "model": self.settings.openai_tts_model, "voice": self.settings.openai_tts_voice,
             "input": narration, "response_format": "pcm",
@@ -238,14 +273,48 @@ class AIProvider:
             raise ProviderError("无法连接云端语音服务。") from exc
         return pcm_to_wav(bytes(output))
 
+    async def synthesize_deepseek(self, narration: str, voice: DeepSeekVoice) -> AudioResult:
+        key = self.settings.deepseek_api_key
+        if not key:
+            raise ProviderError("DeepSeek 语音需要 DEEPSEEK_API_KEY。", 503, blocks_tts=True)
+        base = self.settings.deepseek_api_base.rstrip("/").removesuffix("/v1")
+        payload = {"text": narration, "voice_id": voice, "format": "pcm", "filter_markdown": False}
+        try:
+            async with self.client.stream("POST", f"{base}/v1/tools/tts", json=payload,
+                                          headers={"Authorization": f"Bearer {key}"}, timeout=40) as response:
+                if response.status_code in {401, 402, 403}:
+                    raise ProviderError("DeepSeek 语音访问被拒绝，请检查密钥、权限和余额。", blocks_tts=True)
+                if response.status_code == 429:
+                    raise ProviderError("DeepSeek 语音请求过于频繁，请稍后再试。", 429)
+                return await read_pcm_response(response)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise ProviderError("DeepSeek 语音合成超时。", 504) from exc
+        except (httpx.HTTPError, httpx.StreamError, ValueError) as exc:
+            raise ProviderError("DeepSeek 语音合成失败，请稍后再试。") from exc
+
+    async def synthesize_kokoro(self, narration: str, language: str, character: dict) -> AudioResult:
+        voice = character.get("kokoro", {}).get(language)
+        if not voice:
+            raise ProviderError(KOKORO_UNAVAILABLE, blocks_tts=True)
+        payload = {"model": "kokoro", "input": narration, "voice": voice, "response_format": "pcm"}
+        try:
+            # Never forward text through system proxies or follow a redirect away from loopback.
+            async with asyncio.timeout(12), httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=12) as client:
+                async with client.stream("POST", "http://127.0.0.1:8880/v1/audio/speech", json=payload) as response:
+                    return await read_pcm_response(response)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise ProviderError(KOKORO_TIMEOUT, 504, blocks_tts=True) from exc
+        except (httpx.HTTPError, httpx.StreamError, ValueError) as exc:
+            raise ProviderError(KOKORO_UNAVAILABLE, blocks_tts=True) from exc
+
     async def synthesize_elevenlabs(self, narration: str, language: str, character: str) -> AudioResult:
         key = self.settings.elevenlabs_api_key
         if not key:
-            raise ProviderError("请先在 backend/.env 设置 ELEVENLABS_API_KEY，然后重启后端。", 503)
+            raise ProviderError("请先在 backend/.env 设置 ELEVENLABS_API_KEY，然后重启后端。", 503, blocks_tts=True)
         voice_id = self.settings.elevenlabs_voice_for(character)
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", voice_id):
             variable = f"ELEVENLABS_{character.upper()}_VOICE_ID"
-            raise ProviderError(f"请先在 backend/.env 设置 {variable}，然后重启后端。", 503)
+            raise ProviderError(f"请先在 backend/.env 设置 {variable}，然后重启后端。", 503, blocks_tts=True)
         payload = {"text": narration, "model_id": self.settings.elevenlabs_tts_model}
         if self.settings.elevenlabs_tts_model != "eleven_multilingual_v2":
             payload["language_code"] = language.split("-")[0]
@@ -259,9 +328,10 @@ class AIProvider:
                 if response.status_code == 402:
                     raise ProviderError("ElevenLabs 要求付费权限（payment_required），请检查账户套餐及该声音的 API 使用权限。", 402)
                 if response.status_code == 404:
-                    raise ProviderError("ElevenLabs 找不到所选声音，请检查 My Voices 和 Voice ID。")
+                    raise ProviderError("ElevenLabs 找不到所选声音，请检查 My Voices 和 Voice ID。", blocks_tts=True)
                 if response.status_code in {400, 403, 422}:
-                    raise ProviderError("ElevenLabs 无法使用所选声音，请检查 My Voices、Voice ID、模型及账户套餐权限。")
+                    raise ProviderError("ElevenLabs 无法使用所选声音，请检查 My Voices、Voice ID、模型及账户套餐权限。",
+                                        blocks_tts=response.status_code == 403)
                 check_status(response, "ElevenLabs")
                 content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
                 if content_type and not (content_type.startswith("audio/") or content_type == "application/octet-stream"):

@@ -1,4 +1,5 @@
 import type { NarrationResponse, RuntimeConfig, SpeechAudio } from './types';
+import { characters, previewLine, selectVoice } from './characters';
 
 export interface Speaker {
   play(result: NarrationResponse, config: RuntimeConfig, signal: AbortSignal): Promise<void>;
@@ -78,10 +79,7 @@ export class AudioPlayer implements Speaker {
   async previewBrowserVoice(config: RuntimeConfig, signal: AbortSignal) {
     if (signal.aborted) return;
     this.stop();
-    const text = config.narration.language === 'zh-CN'
-      ? '你好，这是一段浏览器语音测试。'
-      : 'Hello. This is a browser voice test.';
-    await this.speakInBrowser(text, config, signal);
+    await this.speakInBrowser(previewLine(config.narration), config, signal);
   }
 
   private async speakInBrowser(text: string, config: RuntimeConfig, signal: AbortSignal) {
@@ -91,12 +89,14 @@ export class AudioPlayer implements Speaker {
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = config.narration.language;
     utterance.volume = config.audio.volume;
-    utterance.rate = config.audio.speech_rate;
-    const language = config.narration.language.split('-')[0].toLowerCase();
-    const voices = synth.getVoices().filter(voice => voice.lang.toLowerCase().startsWith(language));
-    const preferred = voices.find(voice => voice.voiceURI === config.audio.browser_voice_uri)
-      || voices.find(voice => voice.localService) || voices[0];
-    if (preferred) utterance.voice = preferred;
+    const character = characters[config.narration.character];
+    utterance.rate = Math.max(.6, Math.min(1.5, config.audio.speech_rate * character.rate));
+    utterance.pitch = character.pitch;
+    const preferred = selectVoice(synth.getVoices(), config);
+    if (preferred) {
+      utterance.voice = preferred;
+      utterance.lang = preferred.lang;
+    }
     const voiceName = preferred ? `${preferred.name}（${preferred.localService ? '本机' : '在线'}）` : '系统默认声音';
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -126,7 +126,7 @@ export class AudioPlayer implements Speaker {
         started = true;
         clearTimeout(startupTimer);
         playbackTimer = setTimeout(() => finish(new Error(`${voiceName}已开始播放，但未正常结束；字幕已保留`)),
-          Math.min(90000, Math.max(15000, text.length * 700 / config.audio.speech_rate)));
+          Math.min(90000, Math.max(15000, text.length * 700 / utterance.rate)));
       };
       utterance.onend = () => finish();
       utterance.onerror = event => finish(new Error(`${voiceName}播放失败（${event.error}）：${BROWSER_SPEECH_ERRORS[event.error] || '浏览器语音服务异常'}；字幕已保留`));

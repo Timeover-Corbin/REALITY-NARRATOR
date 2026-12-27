@@ -1,5 +1,7 @@
 import type { Frame, RuntimeConfig } from './types';
 
+const frameBytes = (frame: Frame) => frame.blob.size + (frame.signature?.byteLength ?? 0);
+
 export class FrameBuffer {
   private frames: Frame[] = [];
   private bytes = 0;
@@ -7,11 +9,11 @@ export class FrameBuffer {
   push(frame: Frame) {
     if (this.frames.length && frame.capturedAtMs <= this.frames[this.frames.length - 1].capturedAtMs) return;
     this.frames.push(frame);
-    this.bytes += frame.blob.size;
+    this.bytes += frameBytes(frame);
     const cutoff = frame.capturedAtMs - this.config.window_seconds * 1000;
     // Retain one boundary frame; selection still uses only frames inside the window.
     while (this.frames.length > 1 && (this.frames[1].capturedAtMs <= cutoff || this.bytes > this.config.max_buffer_mb * 1024 * 1024)) {
-      this.bytes -= this.frames.shift()!.blob.size;
+      this.bytes -= frameBytes(this.frames.shift()!);
     }
   }
   stats(now: number) {
@@ -35,12 +37,33 @@ export class FrameBuffer {
   clear() { this.frames = []; this.bytes = 0; }
 }
 
+function createMotionReader() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 18;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) return;
+  context.imageSmoothingQuality = 'high';
+  return (source: HTMLCanvasElement) => {
+    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+    const luma = new Uint8Array(canvas.width * canvas.height);
+    for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+      luma[i] = (77 * data[p] + 150 * data[p + 1] + 29 * data[p + 2] + 128) >> 8;
+    }
+    return luma;
+  };
+}
+
 export class CameraSampler {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private active = false;
   private canvas = document.createElement('canvas');
   private sequence = 0;
-  constructor(private video: HTMLVideoElement, private buffer: FrameBuffer, private config: RuntimeConfig['capture'], private onError: (message: string) => void) {}
+  private readMotion?: (source: HTMLCanvasElement) => Uint8Array;
+  constructor(private video: HTMLVideoElement, private buffer: FrameBuffer, private config: RuntimeConfig['capture'], private onError: (message: string) => void, measureMotion = true) {
+    if (measureMotion) this.readMotion = createMotionReader();
+  }
   start() { this.active = true; void this.tick(); }
   stop() { this.active = false; clearTimeout(this.timer); }
   private async tick() {
@@ -53,9 +76,12 @@ export class CameraSampler {
         if (!context) throw new Error('无法创建画面采集画布');
         context.drawImage(this.video, 0, 0, this.canvas.width, this.canvas.height);
         const capturedAtMs = performance.now();
+        let signature: Uint8Array | undefined;
+        try { signature = this.readMotion?.(this.canvas); }
+        catch { this.readMotion = undefined; } // Continue JPEG capture if canvas readback is unavailable.
         const blob = await new Promise<Blob | null>(resolve => this.canvas.toBlob(resolve, 'image/jpeg', this.config.jpeg_quality));
         if (!blob) throw new Error('JPEG画面压缩失败');
-        if (this.active) this.buffer.push({ id: this.sequence++, capturedAtMs, blob });
+        if (this.active) this.buffer.push({ id: this.sequence++, capturedAtMs, blob, signature });
       }
     } catch (error) {
       this.stop();
