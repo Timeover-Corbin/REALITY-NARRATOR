@@ -3,7 +3,7 @@ import secrets
 from string import Template
 from pathlib import Path
 
-from .models import BatchMetadata
+from .models import BatchMetadata, MIN_SALIENCE
 
 PROMPT_DIR = Path(__file__).resolve().parents[1] / "prompts"
 
@@ -33,12 +33,15 @@ def build_prompt(metadata: BatchMetadata, style: dict) -> str:
     template = (PROMPT_DIR / "base.md").read_text(encoding="utf-8")
     history_size = metadata.config.loop.history_size
     recent = metadata.recent_narrations[-history_size:] if history_size else []
+    events = [event.model_dump() for event in metadata.remembered_events]
     values = {
         "character_instruction": load_character(metadata.config.narration.character)["instruction"],
         "style_instruction": style["instruction"],
         "language": "Simplified Chinese" if metadata.config.narration.language == "zh-CN" else "English",
         "max_characters": metadata.config.narration.max_characters,
         "recent_narrations": json.dumps(recent, ensure_ascii=False),
+        "recent_events": json.dumps(events, ensure_ascii=False, separators=(",", ":")),
+        "min_salience": MIN_SALIENCE[metadata.config.narration.chattiness],
     }
     # One pass keeps history data from expanding other template placeholders.
     return Template(template).substitute(values)

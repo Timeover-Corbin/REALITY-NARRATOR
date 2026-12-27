@@ -1,9 +1,17 @@
-from typing import Literal
+from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 StyleId = Literal["deadpan", "documentary", "bureaucratic", "epic", "unreliable"]
-CharacterId = Literal["grandma", "skeptic"]
+CharacterId = Literal["grandma", "skeptic", "butler", "sportscaster", "advisor"]
+ElevenLabsCharacter = Literal["grandma", "skeptic"]
+DeepSeekVoice = Literal["stella", "tide"]
+Chattiness = Literal["quiet", "normal", "unhinged"]
+MIN_SALIENCE: dict[Chattiness, int] = {"quiet": 3, "normal": 2, "unhinged": 1}
+EVENT_TYPE_PATTERN = r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$"
+EventType = Annotated[str, Field(pattern=EVENT_TYPE_PATTERN, max_length=48)]
+EventState = Literal["start", "ongoing", "end", "reversal", "none"]
+Salience = Annotated[int, Field(strict=True, ge=0, le=3)]
 
 
 class StrictModel(BaseModel):
@@ -35,8 +43,11 @@ class LoopConfig(StrictModel):
 
 
 class NarrationConfig(StrictModel):
-    provider: Literal["openai", "deepseek"] = "openai"
+    provider: Literal["openai", "deepseek"] = "deepseek"
     character: CharacterId = "grandma"
+    chattiness: Chattiness = "normal"
+    event_memory: StrictBool = True
+    smart_silence: StrictBool = True
     language: Literal["zh-CN", "en-US"]
     style_mode: Literal["random", "fixed"]
     fixed_style: StyleId
@@ -45,7 +56,8 @@ class NarrationConfig(StrictModel):
 
 
 class AudioConfig(StrictModel):
-    provider: Literal["browser", "openai", "elevenlabs"] = "browser"
+    provider: Literal["browser", "openai", "elevenlabs", "kokoro", "deepseek"] = "browser"
+    deepseek_voice: DeepSeekVoice = "stella"
     browser_voice_uri: str = Field(default="", max_length=500)
     volume: float = Field(ge=0, le=1)
     speech_rate: float = Field(ge=0.6, le=1.5)
@@ -59,8 +71,25 @@ class RuntimeConfig(StrictModel):
 
 
 class VoicePreviewRequest(StrictModel):
+    provider: Literal["elevenlabs", "kokoro", "deepseek"] = "elevenlabs"
+    deepseek_voice: DeepSeekVoice = "stella"
     character: CharacterId
     language: Literal["zh-CN", "en-US"] = "en-US"
+
+    @model_validator(mode="after")
+    def validate_voice(self):
+        if self.provider == "elevenlabs" and self.character not in get_args(ElevenLabsCharacter):
+            raise ValueError("此角色没有配置 ElevenLabs 音色。")
+        return self
+
+
+class RecentEvent(StrictModel):
+    event_type: EventType
+    event_state: EventState
+    salience: Salience
+    observation: str = Field(max_length=160)
+    age_seconds: float = Field(strict=True, ge=0, le=60)
+    spoken: StrictBool
 
 
 class BatchMetadata(StrictModel):
@@ -70,6 +99,13 @@ class BatchMetadata(StrictModel):
     frame_timestamps_ms: list[float] = Field(min_length=6, max_length=18)
     recent_narrations: list[str] = Field(default_factory=list, max_length=10)
     recent_styles: list[StyleId] = Field(default_factory=list, max_length=10)
+    recent_events: list[RecentEvent] = Field(default_factory=list, max_length=8)
+
+    @property
+    def remembered_events(self) -> list[RecentEvent]:
+        if not self.config.narration.event_memory or not self.config.loop.history_size:
+            return []
+        return self.recent_events
 
     @model_validator(mode="after")
     def validate_batch(self):
@@ -82,18 +118,30 @@ class BatchMetadata(StrictModel):
             raise ValueError("图片超出配置的观察时间范围")
         if any(len(line) > 500 for line in self.recent_narrations):
             raise ValueError("历史旁白过长")
+        if any(a.age_seconds < b.age_seconds for a, b in zip(self.recent_events, self.recent_events[1:])):
+            raise ValueError("历史事件必须从旧到新排列")
         return self
 
 
 class VisionResult(StrictModel):
-    should_speak: bool
+    should_speak: StrictBool
     observation: str = Field(max_length=1000)
     narration: str = Field(max_length=1000)
+    event_type: EventType = "none"
+    event_state: EventState = "none"
+    salience: Salience = 0
 
     @model_validator(mode="after")
     def validate_speech(self):
+        # Older providers return exactly the original three fields. Do not
+        # silently complete a partially populated event from defaults.
+        provided = self.model_fields_set & {"event_type", "event_state", "salience"}
+        if provided and len(provided) != 3:
+            raise ValueError("事件字段不完整")
         self.observation = self.observation.strip()
         self.narration = self.narration.strip()
         if self.should_speak and (not self.observation or not self.narration):
             raise ValueError("播报结果缺少观察或旁白")
+        if not self.should_speak:
+            self.narration = ""
         return self

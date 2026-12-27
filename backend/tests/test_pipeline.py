@@ -152,6 +152,7 @@ def test_http_endpoint_validates_upload_and_returns_audio(config):
 
 
 def test_missing_key_never_silently_uses_demo(config):
+    config["narration"]["provider"] = "openai"
     with TestClient(create_app(Settings())) as client:
         response = client.post("/api/narrate", data={"metadata": metadata(config).model_dump_json()}, files=[("frames", (f"f{i}.jpg", jpeg(), "image/jpeg")) for i in range(12)])
         assert response.status_code == 503

@@ -1,4 +1,4 @@
-import type { BatchRequest, CharacterId, Frame, Health, NarrationResponse, RuntimeConfig, Style, VoicePreviewResponse } from './types';
+import type { BatchRequest, CharacterId, Frame, Health, PreviewProvider, NarrationResponse, RuntimeConfig, Style, VoicePreviewResponse } from './types';
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
@@ -13,7 +13,10 @@ async function jsonRequest<T>(url: string): Promise<T> {
 export const fetchHealth = () => jsonRequest<Health>('/api/health');
 export const fetchConfig = () => jsonRequest<{ defaults: RuntimeConfig; styles: Style[] }>('/api/config');
 
-export async function requestVoicePreview(character: CharacterId, language: RuntimeConfig['narration']['language'], signal: AbortSignal): Promise<VoicePreviewResponse> {
+export async function requestVoicePreview(
+  character: CharacterId, language: RuntimeConfig['narration']['language'], signal: AbortSignal,
+  provider: PreviewProvider = 'elevenlabs', voice: RuntimeConfig['audio']['deepseek_voice'] = 'stella',
+): Promise<VoicePreviewResponse> {
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort, { once: true });
@@ -22,14 +25,17 @@ export async function requestVoicePreview(character: CharacterId, language: Runt
   try {
     const response = await fetch('/api/voices/preview', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ character, language }), signal: controller.signal,
+      body: JSON.stringify({
+        character, language, provider: provider === 'elevenlabs' ? undefined : provider,
+        deepseek_voice: provider === 'deepseek' ? voice : undefined,
+      }), signal: controller.signal,
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
       throw new ApiError(typeof payload.detail === 'string' ? payload.detail : `请求失败（HTTP ${response.status}）`, response.status);
     }
     const result = await response.json() as VoicePreviewResponse;
-    if (result.character !== character || result.audio_source !== 'elevenlabs' || typeof result.narration !== 'string'
+    if (result.character !== character || result.audio_source !== provider || typeof result.narration !== 'string'
       || typeof result.audio_base64 !== 'string' || !result.audio_base64 || result.audio_mime_type !== 'audio/wav') {
       throw new ApiError('声音试听返回了无效音频', 502);
     }
